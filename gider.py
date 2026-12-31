@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QWidget)
 
 APP_NAME = "SİNETECHNİC GİDER"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 OWNER = "Volkan Sezer"
 WEBSITE = "https://www.sinetechnic.com"
 EMAIL = "volkan.sezer@sinetechnic.com"
@@ -149,7 +149,7 @@ DEFAULT_SETTINGS = {
     "telefon_sayfa": "https://wolkansezer.github.io/sinetechnic-gider/",
     "bulut_aralik_sn": 60,
     "teslim_gunu": 14,
-    "pdf_kolon": 3,
+    "pdf_kolon_yatay": 4,
     "otomatik_gonder": True,
     "otomatik_gun": 10,
     "son_oto_deneme": "",
@@ -326,53 +326,6 @@ def _sirala(pts):
     return np.array([pts[s.argmin()], pts[d.argmin()], pts[s.argmax()], pts[d.argmax()]], dtype="float32")
 
 
-def belge_bul(img):
-    """Fotoğraftaki en büyük açık renkli belgeyi (fişi) bulur. (köşeler, kesin_mi) veya None."""
-    import cv2
-    import numpy as np
-    h, w = img.shape[:2]
-    sc = 1000.0 / max(h, w)
-    small = cv2.resize(img, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    t1, _ = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    ust = blur[blur > t1]
-    t2 = cv2.threshold(ust.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[0] if ust.size > 100 else t1
-    beyaz = cv2.inRange(hsv, (0, 0, 0), (180, 70, 255))
-    adaylar = [cv2.bitwise_and(cv2.threshold(blur, t1, 255, cv2.THRESH_BINARY)[1], beyaz)]
-    for t in (t2, max(t1, t2 - 15)):
-        m = cv2.bitwise_and(cv2.threshold(blur, t, 255, cv2.THRESH_BINARY)[1], beyaz)
-        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25)))
-        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21)))
-        adaylar.append(m)
-    edges = cv2.dilate(cv2.Canny(blur, 50, 150), cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=2)
-    adaylar.append(edges)
-    alan_top = small.shape[0] * small.shape[1]
-    en_iyi = None
-    for m in adaylar:
-        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:5]:
-            a = cv2.contourArea(c)
-            if a < 0.05 * alan_top:
-                break
-            if a > 0.97 * alan_top:
-                continue
-            ap = cv2.approxPolyDP(c, 0.02 * cv2.arcLength(c, True), True)
-            dort = len(ap) == 4 and cv2.isContourConvex(ap)
-            q = ap if dort else cv2.boxPoints(cv2.minAreaRect(c)).astype("int32")
-            mm = np.zeros(gray.shape, np.uint8)
-            cv2.drawContours(mm, [q.reshape(-1, 1, 2)], -1, 255, -1)
-            parlak = cv2.mean(gray, mask=mm)[0]
-            dolu = min(1.0, a / (cv2.contourArea(q.reshape(-1, 1, 2).astype("float32")) or 1))
-            skor = a * (parlak / 255.0) ** 4 * dolu ** 2 * (1.2 if dort else 1.0)
-            if en_iyi is None or skor > en_iyi[0]:
-                en_iyi = (skor, q, dort)
-    if en_iyi is None:
-        return None
-    return _sirala(en_iyi[1].astype("float32") / sc), en_iyi[2]
-
-
 def _duzlestir(img, q):
     import cv2
     import numpy as np
@@ -400,69 +353,406 @@ def _tarama_gorunumu(img):
 
 
 def dijital_belge_mi(pil_img):
-    """Ekran görüntüsü / dijital fatura mı? Kenarları neredeyse tamamen beyazsa ve
-    arka planda koyu masa/zemin yoksa taramaya (kırp-düzleştir) gerek yoktur."""
+    """Ekran görüntüsü / dijital fatura mı? Gerçek dijital belgelerin kenarı neredeyse saf beyaz
+    ve pürüzsüzdür; beyaz masa/kâğıt üzerinde çekilen fotoğrafta ise ışık geçişi ve kamera
+    gürültüsü olur. Yalnızca dijital olanlar taramadan geçirilmeden saklanır."""
     import numpy as np
-    g = np.asarray(pil_img.convert("L").resize((400, int(400 * pil_img.height / max(1, pil_img.width)) or 1)))
+    g = np.asarray(pil_img.convert("L").resize((400, max(1, int(400 * pil_img.height / max(1, pil_img.width))))),
+                   dtype=np.float32)
     h, w = g.shape
-    b = max(2, int(min(h, w) * 0.04))
+    b = max(2, int(min(h, w) * 0.03))
     kenar = np.concatenate([g[:b].ravel(), g[-b:].ravel(), g[:, :b].ravel(), g[:, -b:].ravel()])
-    return (kenar > 225).mean() > 0.85 and (g > 200).mean() > 0.6
+    cok_beyaz = (kenar >= 248).mean() > 0.9
+    # fotoğrafta yan yana pikseller arasında sürekli küçük farklar (gürültü) olur
+    gurultu = float(np.median(np.abs(np.diff(g[b:-b, b:-b], axis=1)))) if h > 2 * b and w > 2 * b else 0
+    return cok_beyaz and gurultu < 0.5
 
 
-def belge_tara(pil_img):
-    """PIL görüntüsünden taranmış belge (PIL, gri) üretir. (görüntü, fiş_bulundu_mu)"""
+def _kagit_adaylari(img):
+    """Fotoğraftaki kâğıt (fiş/fatura) bölgelerini bulur: [(dörtgen, alan, kesin_mi), ...] orijinal ölçekte."""
     import cv2
     import numpy as np
-    img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
-    bulundu = False
+    h, w = img.shape[:2]
+    sc = 1000.0 / max(h, w)
+    small = cv2.resize(img, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    alan_top = float(small.shape[0] * small.shape[1])
+    grad = cv2.magnitude(cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3))
+    t1, _ = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ust = blur[blur > t1]
+    t2 = cv2.threshold(ust.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[0] if ust.size > 100 else t1
+    beyaz = cv2.inRange(hsv, (0, 0, 0), (180, 70, 255))
+    maskeler = []
+    for t in (t1, t2, max(t1, t2 - 15)):
+        m = cv2.bitwise_and(cv2.threshold(blur, t, 255, cv2.THRESH_BINARY)[1], beyaz)
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25)))
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+        maskeler.append(m)
+    kenar = cv2.Canny(blur, 30, 110)
+    kenar = cv2.morphologyEx(cv2.dilate(kenar, np.ones((3, 3), np.uint8), iterations=2), cv2.MORPH_CLOSE,
+                             cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
+    dolu = kenar.copy()
+    cnts, _ = cv2.findContours(kenar, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(dolu, cnts, -1, 255, -1)
+    maskeler.append(dolu)
+
+    en_iyi_set = []
+    for m in maskeler:
+        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        set_ = []
+        for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:8]:
+            a = cv2.contourArea(c)
+            if a < 0.03 * alan_top or a > 0.97 * alan_top:
+                continue
+            ap = cv2.approxPolyDP(c, 0.02 * cv2.arcLength(c, True), True)
+            dort = len(ap) == 4 and cv2.isContourConvex(ap)
+            q = ap.reshape(4, 2) if dort else cv2.boxPoints(cv2.minAreaRect(c))
+            q = q.astype("float32")
+            rect_a = cv2.contourArea(q.reshape(-1, 1, 2)) or 1.0
+            dolu_oran = min(1.0, a / rect_a)
+            if dolu_oran < 0.6:
+                continue
+            # ışık geçişini kâğıt sanma: 3+ kenara dayanan veya sınırı keskin olmayan bölge kâğıt değildir
+            gh_, gw_ = gray.shape
+            tol = 0.012 * max(gh_, gw_)
+            dokunan = sum([q[:, 0].min() <= tol, q[:, 1].min() <= tol,
+                           q[:, 0].max() >= gw_ - 1 - tol, q[:, 1].max() >= gh_ - 1 - tol])
+            if dokunan >= 3:
+                continue
+            if not _sinir_keskin(grad, q, tol):
+                continue
+            ic = np.zeros(gray.shape, np.uint8)
+            cv2.drawContours(ic, [q.astype("int32").reshape(-1, 1, 2)], -1, 255, -1)
+            dis = cv2.dilate(ic, np.ones((25, 25), np.uint8)) - ic
+            parlak_ic = cv2.mean(gray, mask=ic)[0]
+            parlak_dis = cv2.mean(gray, mask=dis)[0] if dis.any() else 0
+            kontrast = parlak_ic - parlak_dis
+            if parlak_ic < 120 or kontrast < 6:
+                continue
+            skor = a * (parlak_ic / 255.0) ** 2 * dolu_oran ** 2 * (1.15 if dort else 1.0) * min(1.0, kontrast / 40.0)
+            set_.append((skor, q / sc, a, dort))
+        if not set_:
+            continue
+        set_.sort(key=lambda x: -x[0])
+        # birden çok fiş: en büyüğün en az %30'u kadar olan, birbirine binmeyen kâğıtlar
+        ana = set_[0]
+        secilen = [ana]
+        for s in set_[1:]:
+            if s[2] < 0.3 * ana[2]:
+                continue
+            kutu = cv2.boundingRect(s[1].astype("int32"))
+            if all(_kesisim(kutu, cv2.boundingRect(x[1].astype("int32"))) < 0.2 for x in secilen):
+                secilen.append(s)
+        toplam = sum(s[0] for s in secilen)
+        if not en_iyi_set or toplam > sum(s[0] for s in en_iyi_set):
+            en_iyi_set = secilen
+    sonuc = [(_sirala(s[1]), s[2] / alan_top, s[3]) for s in en_iyi_set]
+    sonuc.sort(key=lambda x: (x[0][:, 0].mean()))   # soldan sağa
+    return sonuc
+
+
+def _sinir_keskin(grad, q, tol):
+    """Dörtgenin görüntü kenarına dayanmayan kenarları boyunca belirgin bir geçiş (kâğıt kenarı) var mı?"""
+    import numpy as np
+    gh, gw = grad.shape
+    degerler = []
+    for i in range(4):
+        p0, p1 = q[i], q[(i + 1) % 4]
+        orta = (p0 + p1) / 2
+        if orta[0] <= tol or orta[1] <= tol or orta[0] >= gw - 1 - tol or orta[1] >= gh - 1 - tol:
+            continue
+        n = int(max(8, np.linalg.norm(p1 - p0) / 3))
+        for t in np.linspace(0.1, 0.9, n):
+            x, y = p0 + (p1 - p0) * t
+            x0, y0 = int(max(0, x - 3)), int(max(0, y - 3))
+            pen = grad[y0:int(min(gh, y + 4)), x0:int(min(gw, x + 4))]
+            if pen.size:
+                degerler.append(float(pen.max()))
+    if not degerler:
+        return True
+    return float(np.median(degerler)) > 25.0
+
+
+def _kesisim(a, b):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0, min(ay + ah, by + bh) - max(ay, by))
+    return ix * iy / float(max(1, min(aw * ah, bw * bh)))
+
+
+def belge_bul(img):
+    """Geriye dönük uyumluluk: en iyi tek belge (köşeler, kesin_mi) veya None."""
+    a = _kagit_adaylari(img)
+    if not a:
+        return None
+    en = max(a, key=lambda x: x[1])
+    return en[0], en[2]
+
+
+def _yazi_acisi(gray):
+    """Yazı satırlarının eğimini (derece) bulur; düzleştirme için."""
+    import cv2
+    import numpy as np
+    h, w = gray.shape
+    sc = 1200.0 / max(h, w)
+    g = cv2.resize(gray, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
+    ink = cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 15)
+    ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    satir = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 3)))
+    cnts, _ = cv2.findContours(satir, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    acilar, agirlik = [], []
+    for c in cnts:
+        (cx, cy), (rw, rh), ang = cv2.minAreaRect(c)
+        if rw < rh:
+            rw, rh = rh, rw
+            ang += 90
+        if rw < 60 or rw < 4 * rh:
+            continue
+        ang = ((ang + 90) % 180) - 90
+        if abs(ang) > 30:
+            continue
+        acilar.append(ang)
+        agirlik.append(rw)
+    if len(acilar) < 3:
+        return 0.0
+    sira = np.argsort(acilar)
+    a = np.array(acilar)[sira]
+    wgt = np.cumsum(np.array(agirlik)[sira])
+    return float(a[np.searchsorted(wgt, wgt[-1] / 2)])   # ağırlıklı medyan
+
+
+def _dondur(img, aci):
+    import cv2
+    h, w = img.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2, h / 2), aci, 1.0)
+    cos, sin = abs(M[0, 0]), abs(M[0, 1])
+    nw, nh = int(h * sin + w * cos), int(h * cos + w * sin)
+    M[0, 2] += nw / 2 - w / 2
+    M[1, 2] += nh / 2 - h / 2
+    return cv2.warpAffine(img, M, (nw, nh), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _yazi_maskesi(img, hedef=1000):
+    """Belirgin yazı piksellerinin maskesi (soluk arka baskı, gölge ve kenar çizgileri ayıklanmış). (maske, ölçek)"""
+    import cv2
+    import numpy as np
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    h, w = gray.shape
+    sc = float(hedef) / max(h, w)
+    g = cv2.resize(gray, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
+    ink = cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 18)
+    ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(ink, 8)
+    keep = np.zeros(n, bool)
+    gh = g.shape[0]
+    for i in range(1, n):
+        x, y, ww, hh, a = st[i]
+        if a >= 6 and hh <= 0.25 * gh and not (ww < 3 and hh > 25) and not (hh < 3 and ww > 40):
+            keep[i] = True
+    return (keep[lab] * 255).astype(np.uint8), sc
+
+
+def _yazi_kirp(img):
+    """Kâğıt kenarı bulunamadığında: yazıların kapladığı bloğu bulup kendi eğimiyle kırpar."""
+    import cv2
+    import numpy as np
+    temiz, sc = _yazi_maskesi(img)
+    gh, gw = temiz.shape
+    blok = cv2.dilate(temiz, cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(gw * 0.02)), max(3, int(gh * 0.03)))))
+    cnts, _ = cv2.findContours(blok, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return img, False
+    alan = [cv2.contourArea(c) for c in cnts]
+    en = max(alan)
+    secili = [c for c, a in zip(cnts, alan) if a >= 0.15 * en]
+    pts = np.vstack(secili).reshape(-1, 2).astype("float32")
+    (cx, cy), (rw, rh), ang = cv2.minAreaRect(pts)
+    if ang > 45:
+        ang -= 90
+        rw, rh = rh, rw
+    elif ang < -45:
+        ang += 90
+        rw, rh = rh, rw
+    if rw * rh > 0.9 * gw * gh and abs(ang) < 0.5:
+        return img, False
+    pad = 0.04 * max(rw, rh)
+    kut = cv2.boxPoints(((cx / sc, cy / sc), ((rw + 2 * pad) / sc, (rh + 2 * pad) / sc), ang))
+    out = _duzlestir(img, _sirala(kut.astype("float32")))
     try:
-        r = belge_bul(img)
-        if r:
-            q, kesin = r
-            img = _duzlestir(img, q)
-            bulundu = True
-            if not kesin:
-                r2 = belge_bul(img)
-                if r2:
-                    a2 = cv2.contourArea(r2[0].reshape(-1, 1, 2))
-                    if 0.45 < a2 / float(img.shape[0] * img.shape[1]) < 0.95:
-                        img = _duzlestir(img, r2[0])
-    except Exception as e:
-        log_yaz("tarama_log.txt", f"belge bulunamadı: {e!r}")
+        a2 = _yazi_acisi(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY))
+        if 0.4 < abs(a2) < 20:
+            out = _dondur(out, a2)
+    except Exception:
+        pass
+    return out, True
+
+
+def _bitir(img):
+    import cv2
     h, w = img.shape[:2]
     if w < 1200:
         f = 1200.0 / w
         img = cv2.resize(img, (int(w * f), int(h * f)), interpolation=cv2.INTER_CUBIC)
+    h, w = img.shape[:2]
     if h > 4000 or w > 2400:
         f = min(4000.0 / h, 2400.0 / w)
         img = cv2.resize(img, (int(w * f), int(h * f)), interpolation=cv2.INTER_AREA)
-    return Image.fromarray(_tarama_gorunumu(img)), bulundu
+    return Image.fromarray(_tarama_gorunumu(img))
 
 
-def gorsel_hazirla(src_bytes, tarama=True):
-    """(kaydedilecek JPEG, orijinal JPEG) döndürür. Tarama açıksa fiş bulunup düzleştirilir."""
+def _tek_belge_isle(img, q, kesin):
+    """Bulunan kâğıdı düzleştirir, kalan eğimi yazı satırlarından düzeltir."""
+    import cv2
+    out = _duzlestir(img, q)
+    if not kesin:   # dörtgen tam bulunamadıysa içte bir kez daha dene
+        r2 = belge_bul(out)
+        if r2:
+            a2 = cv2.contourArea(r2[0].reshape(-1, 1, 2))
+            if 0.45 < a2 / float(out.shape[0] * out.shape[1]) < 0.95:
+                out = _duzlestir(out, r2[0])
+    try:
+        aci = _yazi_acisi(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY))
+        if 0.4 < abs(aci) < 20:
+            out = _dondur(out, aci)
+    except Exception:
+        pass
+    # yatay çekilmiş uzun fiş: dik çevir (yazı satırları yatay kalacak şekilde döndürme yukarıda yapıldı)
+    return out
+
+
+def _yan_yana_bol(img):
+    """Birbirine yakın duran fişleri ayırır: her fişin yazıları tek bir blok oluşturacak kadar
+    genişletilir, aradaki boşluk ise blokları ayrı tutar. Her blok kendi eğimiyle kesilir."""
+    import cv2
+    import numpy as np
+    h, w = img.shape[:2]
+    if w < 0.55 * h:          # tek fiş gibi dar: bölme
+        return [img]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    sc = 900.0 / max(h, w)
+    g = cv2.resize(gray, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
+    gh, gw = g.shape
+    ink = cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 18)
+    ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    # soluk arka yüz baskısını ve kâğıt kenar çizgilerini at: yalnızca belirgin yazı kalsın
+    n, lab, st, _ = cv2.connectedComponentsWithStats(ink, 8)
+    temiz = np.zeros_like(ink)
+    for i in range(1, n):
+        x, y, ww, hh, a = st[i]
+        if a < 6 or hh > 0.25 * gh or (ww < 3 and hh > 25):
+            continue
+        temiz[lab == i] = 255
+    kx = max(3, int(gw * 0.012))
+    ky = max(3, int(gh * 0.08))
+    blok = cv2.dilate(temiz, cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky)))
+    cnts, _ = cv2.findContours(blok, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return [img]
+    alanlar = [cv2.contourArea(c) for c in cnts]
+    en = max(alanlar)
+    secili = [c for c, a in zip(cnts, alanlar) if a >= 0.25 * en and cv2.boundingRect(c)[3] > 0.35 * gh]
+    if len(secili) < 2:
+        return [img]
+    # bir fişin sütunları ayrı fiş sanılmasın: her parça dik-uzun ve boyları birbirine yakın olmalı
+    boylar = []
+    for c in secili:
+        (_, _), (rw, rh), _ = cv2.minAreaRect(c)
+        boylar.append((min(rw, rh), max(rw, rh)))
+    en_uzun = max(b for _, b in boylar)
+    uygun = [a for a, b in boylar if b >= 1.4 * a]          # tek fiş biçiminde (dik ve uzun)
+    if any(b < 0.7 * en_uzun for _, b in boylar) or not uygun:
+        return [img]
+    tek_en = sorted(uygun)[len(uygun) // 2]
+    # biçime uymayan parça ancak birkaç fişin birleşmiş hali olabilir (en az ~1,6 fiş genişliğinde)
+    if any(b < 1.4 * a and a < 1.6 * tek_en for a, b in boylar):
+        return [img]
+    parcalar = []
+    for c in sorted(secili, key=lambda c: cv2.boundingRect(c)[0]):
+        (cx, cy), (rw, rh), ang = cv2.minAreaRect(c)
+        if rw > rh:                      # uzun kenar dikey olsun
+            rw, rh = rh, rw
+            ang += 90
+        ang = ((ang + 90) % 180) - 90
+        if abs(ang) > 30:
+            ang = 0
+        pad = 0.04 * rh
+        rw, rh = rw + 2 * pad - kx * 0.6, rh + 2 * pad - ky * 0.6
+        kut = cv2.boxPoints(((cx / sc, cy / sc), (max(10, rw / sc), max(10, rh / sc)), ang))
+        parcalar.append(_duzlestir(img, _sirala(kut.astype("float32"))))
+    return parcalar
+
+
+def belgeleri_tara(pil_img):
+    """Fotoğraftaki her fiş/faturayı ayrı ayrı bulup taranmış görüntüye çevirir. [PIL, ...] ve bulundu_mu"""
+    import cv2
+    import numpy as np
+    img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    try:
+        adaylar = _kagit_adaylari(img)
+    except Exception as e:
+        log_yaz("tarama_log.txt", f"belge bulma: {e!r}")
+        adaylar = []
+    sonuc = []
+    for q, oran, kesin in adaylar:
+        try:
+            duz = _tek_belge_isle(img, q, kesin)
+            parcalar = _yan_yana_bol(duz)
+            for p in parcalar:
+                sonuc.append(_bitir(p))
+        except Exception as e:
+            log_yaz("tarama_log.txt", f"belge işleme: {e!r}")
+    if sonuc:
+        return sonuc, True
+    try:
+        kirp, ok = _yazi_kirp(img)
+        parcalar = _yan_yana_bol(kirp)
+        if len(parcalar) > 1:
+            return [_bitir(p) for p in parcalar], True
+        return [_bitir(kirp)], ok
+    except Exception as e:
+        log_yaz("tarama_log.txt", f"yazı kırpma: {e!r}")
+        return [_bitir(img)], False
+
+
+def belge_tara(pil_img):
+    """Tek görüntü döndüren eski arayüz (birden çok fiş varsa ilki)."""
+    lst, ok = belgeleri_tara(pil_img)
+    return lst[0], ok
+
+
+def gorsel_hazirla_coklu(src_bytes, tarama=True):
+    """[(kaydedilecek JPEG, orijinal JPEG), ...] — fotoğraftaki her fiş için bir kayıt."""
     _heif()
     im = ImageOps.exif_transpose(Image.open(BytesIO(src_bytes))).convert("RGB")
-    im.thumbnail((3000, 3000))
+    im.thumbnail((3200, 3200))
     orj = BytesIO()
     im.save(orj, "JPEG", quality=85, optimize=True)
     if not tarama:
-        return orj.getvalue(), orj.getvalue()
+        return [(orj.getvalue(), orj.getvalue())]
     try:
         if dijital_belge_mi(im):
-            # dijital fatura/ekran görüntüsü: kırpma ve renk dönüşümü yapma, olduğu gibi sakla
-            return orj.getvalue(), orj.getvalue()
+            return [(orj.getvalue(), orj.getvalue())]
     except Exception:
         pass
     try:
-        sc, _ = belge_tara(im)
+        lst, _ = belgeleri_tara(im)
     except Exception as e:
         log_yaz("tarama_log.txt", f"tarama hatası: {e!r}")
-        sc = ImageEnhance.Sharpness(ImageOps.autocontrast(ImageOps.grayscale(im), cutoff=1)).enhance(1.6)
-    out = BytesIO()
-    sc.convert("L").save(out, "JPEG", quality=88, optimize=True)
-    return out.getvalue(), orj.getvalue()
+        lst = [ImageEnhance.Sharpness(ImageOps.autocontrast(ImageOps.grayscale(im), cutoff=1)).enhance(1.6)]
+    out = []
+    for sc in lst:
+        b = BytesIO()
+        sc.convert("L").save(b, "JPEG", quality=88, optimize=True)
+        out.append((b.getvalue(), orj.getvalue()))
+    return out
+
+
+def gorsel_hazirla(src_bytes, tarama=True):
+    """(kaydedilecek JPEG, orijinal JPEG) — tek belge."""
+    return gorsel_hazirla_coklu(src_bytes, tarama)[0]
 
 
 def orj_yolu(rel):
@@ -470,27 +760,35 @@ def orj_yolu(rel):
     return os.path.join(os.path.dirname(p), "orj", os.path.basename(p))
 
 
-def dosya_kaydet(data: bytes, ext: str, tarih: str, tarama=True):
-    """Belgeyi fisler/YYYY-MM klasörüne kaydeder (orijinali fisler/YYYY-MM/orj altında), ROOT'a göreli yolu döndürür."""
+def dosyalari_kaydet(data: bytes, ext: str, tarih: str, tarama=True):
+    """Belgeyi kaydeder; fotoğrafta birden çok fiş varsa her biri ayrı dosya olur. Göreli yollar listesi."""
     folder = os.path.join(ROOT, "fisler", tarih[:7])
     os.makedirs(folder, exist_ok=True)
     ext = ext.lower()
-    orj = None
+    parcalar = [(data, None)]
     if ext in IMG_EXT:
         try:
-            data, orj = gorsel_hazirla(data, tarama)
+            parcalar = gorsel_hazirla_coklu(data, tarama)
             ext = ".jpg"
         except Exception as e:
             log_yaz("tarama_log.txt", f"görsel hazırlanamadı: {e!r}")
-    name = datetime.now().strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(3) + ext
-    path = os.path.join(folder, name)
-    with open(path, "wb") as f:
-        f.write(data)
-    if orj:
-        os.makedirs(os.path.join(folder, "orj"), exist_ok=True)
-        with open(os.path.join(folder, "orj", name), "wb") as f:
-            f.write(orj)
-    return os.path.relpath(path, ROOT)
+    yollar = []
+    for veri, orj in parcalar:
+        name = datetime.now().strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(3) + ext
+        path = os.path.join(folder, name)
+        with open(path, "wb") as f:
+            f.write(veri)
+        if orj:
+            os.makedirs(os.path.join(folder, "orj"), exist_ok=True)
+            with open(os.path.join(folder, "orj", name), "wb") as f:
+                f.write(orj)
+        yollar.append(os.path.relpath(path, ROOT))
+    return yollar
+
+
+def dosya_kaydet(data: bytes, ext: str, tarih: str, tarama=True):
+    """Tek dosya kaydeden eski arayüz (birden çok fiş varsa hepsi kaydedilir, ilki döner)."""
+    return dosyalari_kaydet(data, ext, tarih, tarama)[0]
 
 
 def abs_path(rel):
@@ -740,7 +1038,8 @@ def fis_ayristir(text, benim_vkn=None):
             break
     else:
         for ln in lines[:6]:
-            if len(re.sub(r"[^A-Z]", "", ln)) >= 4 and not re.search(r"\d{1,2}[./-]\d{1,2}[./-]\d{2}", ln):
+            if (len(re.sub(r"[^A-Z]", "", ln)) >= 4 and not re.search(r"\d{1,2}[./-]\d{1,2}[./-]\d{2}", ln)
+                    and not TUTAR_RE.search(ln) and not re.search(r"[*%]|\bLT\b|KDV|TOPLAM|MOTORIN|BENZIN", ln)):
                 out["firma"] = ln.title()[:60]
                 break
     return out
@@ -887,14 +1186,15 @@ class TelefonSunucu:
             secilen = fields.get("tarih") or today
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", secilen):
                 secilen = today
-            rel = dosya_kaydet(data, ext, secilen, self.s.get("tarama_modu", True))
+            yollar = dosyalari_kaydet(data, ext, secilen, self.s.get("tarama_modu", True))
             kat = fields.get("kategori") or "Diğer"
-            fid = outer_add(self.db, rel, secilen, kaynak="Telefon", kategori=kat,
-                            tarih_kesin=1 if secilen != today else 0,
-                            odeme=fields.get("odeme") or "Kredi Kartı",
-                            plaka=fields.get("plaka", "").upper(),
-                            aciklama=fields.get("not", ""), tutar=tutar or 0)
-            ids.append(fid)
+            for rel in yollar:
+                fid = outer_add(self.db, rel, secilen, kaynak="Telefon", kategori=kat,
+                                tarih_kesin=1 if secilen != today else 0,
+                                odeme=fields.get("odeme") or "Kredi Kartı",
+                                plaka=fields.get("plaka", "").upper(),
+                                aciklama=fields.get("not", ""), tutar=(tutar or 0) if len(yollar) == 1 else 0)
+                ids.append(fid)
         if ids:
             self.bridge.yeni_fis.emit(ids)
         return ids
@@ -958,7 +1258,7 @@ _bulut_kilit = threading.Lock()
 KAYIT_ALANLAR = ["id", "tarih", "firma", "vkn", "belge_turu", "belge_no", "kategori", "tutar", "kdv_orani",
                  "kdv", "odeme", "plaka", "aciklama", "gonderildi", "ek_no", "kaynak"]
 BULUT_AYAR_ALANLAR = ["firma", "firma_vkn", "muhasebeci_ad", "muhasebeci_eposta", "bana_kopya", "smtp_host",
-                      "smtp_port", "smtp_guvenlik", "smtp_kullanici", "teslim_gunu", "pdf_kolon"]
+                      "smtp_port", "smtp_guvenlik", "smtp_kullanici", "teslim_gunu", "pdf_kolon_yatay"]
 
 
 def gh_dosya_al(repo, tok, path, raw=True):
@@ -1090,20 +1390,20 @@ class BulutIs(QRunnable):
             tarih = meta.get("tarih") or date.today().isoformat()
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", tarih):
                 tarih = date.today().isoformat()
-            rel = dosya_kaydet(data, ext, tarih, self.s.get("tarama_modu", True))
-            yeni = outer_add(self.db, rel, tarih, kaynak="Telefon (GitHub)", kaynak_adi=name,
-                             kategori=meta.get("kategori") or "Diğer",
-                             odeme=meta.get("odeme") or "Kredi Kartı",
-                             plaka=(meta.get("plaka") or "").upper(),
-                             aciklama=meta.get("not") or "",
-                             tutar=sayi_oku(str(meta.get("tutar") or "")) or 0,
-                             tarih_kesin=1 if meta.get("tarih_kesin") else 0)
+            yollar = dosyalari_kaydet(data, ext, tarih, self.s.get("tarama_modu", True))
+            yeniler = [outer_add(self.db, rel, tarih, kaynak="Telefon (GitHub)", kaynak_adi=name,
+                                 kategori=meta.get("kategori") or "Diğer",
+                                 odeme=meta.get("odeme") or "Kredi Kartı",
+                                 plaka=(meta.get("plaka") or "").upper(),
+                                 aciklama=meta.get("not") or "",
+                                 tutar=(sayi_oku(str(meta.get("tutar") or "")) or 0) if len(yollar) == 1 else 0,
+                                 tarih_kesin=1 if meta.get("tarih_kesin") else 0) for rel in yollar]
             # telefondan muhasebeciye zaten gönderildiyse işaretle
             ym = tarih[:7]
             if ym not in gonderim_cache:
                 gonderim_cache[ym] = gh_json_al(repo, tok, f"arsiv/{ym}/gonderim.json", {"gonderimler": []})[1]
             gonderim_uygula(self.db, ym, gonderim_cache[ym])
-            ids.append(yeni)
+            ids.extend(yeniler)
             gh_istek("DELETE", f"{GH_API}/repos/{repo}/contents/{quote(path)}", tok,
                      {"message": f"alindi {name[:10]}", "sha": sha})
         return ids
@@ -1279,10 +1579,10 @@ def _pdf_font():
     return "Helvetica", "Helvetica-Bold"
 
 
-def fis_pdf_olustur(pdf, baslik, alt_baslik, gruplar, kod, belge_yolu, kolon=3):
-    """Fişleri tarih sırasıyla, sayfada yan yana (soldan sağa, satır satır) dizer.
-    Her grup (akaryakıt / diğer) yeni sayfadan başlar."""
-    from reportlab.lib.pagesizes import A4
+def fis_pdf_olustur(pdf, baslik, alt_baslik, gruplar, kod, belge_yolu, kolon=4):
+    """Fişleri tarih sırasıyla, A4 YATAY sayfada yan yana (soldan sağa) dizer.
+    Her grup (akaryakıt / diğer) yeni sayfadan başlar; özet ve faturalar A4 dikey sayfadır."""
+    from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfgen import canvas
 
@@ -1334,6 +1634,12 @@ def fis_pdf_olustur(pdf, baslik, alt_baslik, gruplar, kod, belge_yolu, kolon=3):
                                           f"KDV: {tl(sum(r['kdv'] or 0 for r in hepsi))}")
     c.showPage()
 
+    # fiş sayfaları A4 yatay; faturalar A4 dikey tam sayfa
+    DIKEY, YATAY = A4, landscape(A4)
+    W, H = YATAY
+    col_w = (W - 2 * M - GAP * (kolon - 1)) / kolon
+    c.setPageSize(YATAY)
+
     # --- belge sayfaları: fişler yan yana, faturalar tam sayfa (tarih sırası korunur)
     araya_pdf = []          # (kaç sayfadan sonra, pdf yolu)
     tamamlanan = lambda: c.getPageNumber() - 1  # noqa: E731
@@ -1355,16 +1661,26 @@ def fis_pdf_olustur(pdf, baslik, alt_baslik, gruplar, kod, belge_yolu, kolon=3):
             iw, ih = ir.getSize()
         except Exception:
             return
-        baslik_cubugu(ad)
+        Wd, Hd = DIKEY if ih >= iw else YATAY
+        c.setPageSize((Wd, Hd))
+        c.setFillColorRGB(0.07, 0.11, 0.19)
+        c.rect(0, Hd - 26, Wd, 26, fill=1, stroke=0)
+        c.setFillColorRGB(1, 1, 1)
+        c.setFont(FB, 11)
+        c.drawString(M, Hd - 17, ad)
+        c.setFont(F, 9)
+        c.drawRightString(Wd - M, Hd - 17, alt_baslik)
+        c.setFillColorRGB(0, 0, 0)
         c.setFont(FB, 10)
-        c.drawString(M, H - 42, f"{kod.get(r['id'], '')}  {r['tarih'][8:10]}.{r['tarih'][5:7]}.{r['tarih'][:4]}  "
-                                f"{(r['firma'] or '-')[:60]}")
-        c.drawRightString(W - M, H - 42, tl(r["tutar"] or 0))
-        ust = H - 50
-        s = min((W - 2 * M) / iw, (ust - M) / ih)
-        w_, h_ = iw * s, ih * s
-        c.drawImage(ir, (W - w_) / 2, ust - h_, w_, h_)
+        c.drawString(M, Hd - 42, f"{kod.get(r['id'], '')}  {r['tarih'][8:10]}.{r['tarih'][5:7]}.{r['tarih'][:4]}  "
+                                 f"{(r['firma'] or '-')[:60]}")
+        c.drawRightString(Wd - M, Hd - 42, tl(r["tutar"] or 0))
+        ust = Hd - 50
+        s_ = min((Wd - 2 * M) / iw, (ust - M) / ih)
+        w_, h_ = iw * s_, ih * s_
+        c.drawImage(ir, (Wd - w_) / 2, ust - h_, w_, h_)
         c.showPage()
+        c.setPageSize(YATAY)
 
     for ad, g in gruplar:
         if not g:
@@ -1613,7 +1929,7 @@ def paket_olustur(db, ym, settings, rows=None, ek_no=0):
     pdf = os.path.join(out_dir, f"{ym}_{firma}_Fisler{ek_dosya}.pdf")
     fis_pdf_olustur(pdf, f"{settings.get('firma', '')} — Gider Belgeleri",
                     f"{ay_adi(ym)}{ek_etiket}", gruplar, kod, belge_yolu,
-                    kolon=int(settings.get("pdf_kolon", 3)))
+                    kolon=int(settings.get("pdf_kolon_yatay", 4)))
 
     zp = os.path.join(out_dir, f"{ym}_{firma}_Gider_Paketi{ek_dosya}.zip")
     with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
@@ -1848,9 +2164,9 @@ class AyarlarDialog(QDialog):
         f.addRow("Otomatik gönderim günü:", self.otogun)
         self.kolon = QSpinBox()
         self.kolon.setRange(2, 5)
-        self.kolon.setValue(int(s.get("pdf_kolon", 3)))
+        self.kolon.setValue(int(s.get("pdf_kolon_yatay", 4)))
         self.kolon.setSuffix(" fiş yan yana")
-        f.addRow("PDF'te bir satırda:", self.kolon)
+        f.addRow("A4 yatay sayfada:", self.kolon)
         f.addRow(QLabel("<b>☁ GitHub (her yerden telefonla ekleme)</b>"))
         self.gh_repo = QLineEdit(s.get("github_repo", ""))
         self.gh_tok = QLineEdit(gh_anahtar(s))
@@ -1896,7 +2212,7 @@ class AyarlarDialog(QDialog):
         s["otomatik_ocr"] = self.ocr.isChecked()
         s["tarama_modu"] = self.tarama.isChecked()
         s["teslim_gunu"] = self.teslim.value()
-        s["pdf_kolon"] = self.kolon.value()
+        s["pdf_kolon_yatay"] = self.kolon.value()
         s["otomatik_gonder"] = self.oto.isChecked()
         s["otomatik_gun"] = min(self.otogun.value(), self.teslim.value())
         s["github_repo"] = self.gh_repo.text().strip()
@@ -2421,8 +2737,8 @@ class Main(QMainWindow):
             with open(p, "rb") as f:
                 data = f.read()
             t = date.fromtimestamp(os.path.getmtime(p)).isoformat()
-            rel = dosya_kaydet(data, os.path.splitext(p)[1], t, self.s.get("tarama_modu", True))
-            ids.append(outer_add(self.db, rel, t, kaynak="PC"))
+            for rel in dosyalari_kaydet(data, os.path.splitext(p)[1], t, self.s.get("tarama_modu", True)):
+                ids.append(outer_add(self.db, rel, t, kaynak="PC"))
         if ids:
             self.yeni_fisler(ids)
             self.status.setText(f"➕ {len(ids)} belge eklendi")

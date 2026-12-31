@@ -104,15 +104,16 @@ def main():
             if tarih[:7] != ym:
                 continue
             with open(os.path.join(gelen_klasor, ad), "rb") as f:
-                rel = gider.dosya_kaydet(f.read(), ext, tarih, True)
-            nid += 1
-            gider.outer_add(db, rel, tarih, id=nid, kaynak="Telefon (bulut)", kaynak_adi=ad,
-                            kategori=meta.get("kategori") or "Diğer", odeme=meta.get("odeme") or "Kredi Kartı",
-                            plaka=(meta.get("plaka") or "").upper(), aciklama=meta.get("not") or "",
-                            tutar=gider.sayi_oku(str(meta.get("tutar") or "")) or 0,
-                            tarih_kesin=1 if meta.get("tarih_kesin") else 0)
-            gider.OcrIs(db, nid, _Kopru()).run()
-            gelen_map[nid] = ad
+                yollar = gider.dosyalari_kaydet(f.read(), ext, tarih, True)
+            for rel in yollar:
+                nid += 1
+                gider.outer_add(db, rel, tarih, id=nid, kaynak="Telefon (bulut)", kaynak_adi=ad,
+                                kategori=meta.get("kategori") or "Diğer", odeme=meta.get("odeme") or "Kredi Kartı",
+                                plaka=(meta.get("plaka") or "").upper(), aciklama=meta.get("not") or "",
+                                tutar=(gider.sayi_oku(str(meta.get("tutar") or "")) or 0) if len(yollar) == 1 else 0,
+                                tarih_kesin=1 if meta.get("tarih_kesin") else 0)
+                gider.OcrIs(db, nid, _Kopru()).run()
+                gelen_map[nid] = ad
 
     tum = db.month(ym)
     rows = [r for r in tum if not r["gonderildi"]]
@@ -126,7 +127,7 @@ def main():
     gonderim["gonderimler"].append({
         "zaman": datetime.now().isoformat(timespec="seconds"), "ek_no": ek_no, "kaynak": "telefon",
         "kayit_idler": [r["id"] for r in rows if r["id"] < GELEN_ID_BAS],
-        "gelen_adlar": [gelen_map[r["id"]] for r in rows if r["id"] in gelen_map],
+        "gelen_adlar": sorted({gelen_map[r["id"]] for r in rows if r["id"] in gelen_map}),
         "adet": paket["adet"], "toplam": round(paket["toplam"], 2)})
     yaz_json(gonderim_p, gonderim)
     etiket = f" EK {ek_no}" if ek_no else ""
